@@ -106,6 +106,13 @@ pub enum DecodingError {
     InvalidProgressionIterator,
     /// Unexpected end of data.
     UnexpectedEof,
+    /// An exact decode was asked of a component that is not reversible: it is
+    /// quantised, or transformed by the irreversible 9-7 filter, so its
+    /// samples are not integers the codestream states.
+    NotReversible,
+    /// An exact decode was asked at a reduced resolution, whose samples are
+    /// not the image's.
+    ExactAtReducedResolution,
 }
 
 /// Errors related to color space and component handling.
@@ -210,6 +217,12 @@ impl fmt::Display for DecodingError {
                 write!(f, "a progression iterator was invalid")
             }
             Self::UnexpectedEof => write!(f, "unexpected end of data"),
+            Self::NotReversible => {
+                write!(f, "an exact decode needs every component to be reversible")
+            }
+            Self::ExactAtReducedResolution => {
+                write!(f, "an exact decode needs the full resolution")
+            }
         }
     }
 }

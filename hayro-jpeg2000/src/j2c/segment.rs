@@ -11,7 +11,7 @@ use super::tile::{Tile, TilePart};
 use crate::error::{Result, TileError, bail};
 use crate::reader::BitReader;
 
-pub(crate) const MAX_BITPLANE_COUNT: u8 = 32;
+pub(crate) const MAX_BITPLANE_COUNT: u8 = super::bitplane::BITPLANE_BIT_SIZE as u8;
 
 pub(crate) fn parse<'a, 'b>(
     tile: &'b Tile<'a>,
@@ -123,7 +123,7 @@ fn resolve_segments(
     storage: &mut DecompositionStorage<'_>,
     component_info: &ComponentInfo,
 ) -> Option<()> {
-    // We don't support more than 32-bit precision.
+    // At most 63 bit-planes, one coefficient's magnitude bits.
     const MAX_CODING_PASSES: u8 = 1 + 3 * (MAX_BITPLANE_COUNT - 1);
 
     let sub_band = &storage.sub_bands[sub_band_dx];

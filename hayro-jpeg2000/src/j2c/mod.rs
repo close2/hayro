@@ -3,6 +3,7 @@ mod bitplane;
 mod build;
 mod codestream;
 mod decode;
+mod exact;
 mod idwt;
 mod mct;
 mod progression;
@@ -19,6 +20,7 @@ use crate::reader::BitReader;
 use crate::{DecodeSettings, Image, resolve_alpha_and_color_space};
 
 use crate::math::{SIMD_WIDTH, SimdBuffer};
+use alloc::vec::Vec;
 pub(crate) use codestream::Header;
 pub use decode::DecoderContext;
 pub(crate) use decode::decode;
@@ -26,6 +28,27 @@ pub(crate) use decode::decode;
 pub(crate) struct ParsedCodestream<'a> {
     pub(crate) header: Header<'a>,
     pub(crate) data: &'a [u8],
+}
+
+/// One component of an exact decode ([`crate::Image::decode_exact`]): the
+/// integers the codestream states.
+#[derive(Debug, Clone)]
+pub struct ExactComponent {
+    pub(crate) samples: Vec<i64>,
+    pub(crate) bit_depth: u8,
+}
+
+impl ExactComponent {
+    /// The bit depth of this component, 1 to 38 (ISO/IEC 15444-1 Table A.11).
+    pub fn bit_depth(&self) -> u8 {
+        self.bit_depth
+    }
+
+    /// The samples of this component, row by row, each the integer the
+    /// codestream states after G.1.2's DC level shift.
+    pub fn samples(&self) -> &[i64] {
+        &self.samples
+    }
 }
 
 /// Decoded data for one JPEG2000 component.

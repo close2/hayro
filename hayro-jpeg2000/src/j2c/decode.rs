@@ -7,7 +7,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use super::bitplane::{BitPlaneDecodeBuffers, BitPlaneDecodeContext};
+use super::bitplane::{BitPlaneDecodeBuffers, BitPlaneDecodeContext, Magnitude, Narrow, Wide};
 use super::build::{CodeBlock, Decomposition, Layer, Precinct, Segment, SubBand, SubBandType};
 use super::codestream::{
     ComponentInfo, Header, ProgressionOrder, QuantizationStyle, WaveletTransform,
@@ -22,7 +22,7 @@ use super::progression::{
 };
 use super::tag_tree::TagNode;
 use super::tile::{ComponentTile, ResolutionTile, Tile};
-use super::{ComponentData, bitplane, build, idwt, mct, segment, tile};
+use super::{ComponentData, bitplane, build, exact, idwt, mct, segment, tile};
 use crate::error::{DecodingError, Result, TileError, ValidationError, bail};
 use crate::j2c::segment::MAX_BITPLANE_COUNT;
 use crate::math::SimdBuffer;
@@ -83,6 +83,7 @@ pub(crate) fn decode<'a>(
             progression_iterator,
             &mut ctx.tile_decode_context,
             &mut ctx.channel_data,
+            &mut ctx.exact_channels,
             &mut ctx.storage,
         )?;
     }
@@ -90,6 +91,14 @@ pub(crate) fn decode<'a>(
     // Note that this assumes that either all tiles have MCT or none of them.
     // In theory, only some could have it... But hopefully no such cursed
     // images exist!
+    if ctx.exact {
+        if tiles[0].mct {
+            exact::inverse_rct(&mut ctx.exact_channels, header)?;
+        }
+        exact::apply_sign_shift(&mut ctx.exact_channels, &header.component_infos);
+        return Ok(());
+    }
+
     if tiles[0].mct {
         mct::apply_inverse(&mut ctx.channel_data, &tiles[0].component_infos, header)?;
     }
@@ -105,6 +114,12 @@ pub struct DecoderContext<'a> {
     tile_decode_context: TileDecodeContext,
     /// The raw, decoded samples for each channel.
     pub(crate) channel_data: Vec<ComponentData>,
+    /// Whether the decode is exact: every component reversible, and its
+    /// samples carried as integers in [`Self::exact_channels`] rather than as
+    /// floats in [`Self::channel_data`].
+    pub(crate) exact: bool,
+    /// The samples of each channel of an exact decode.
+    pub(crate) exact_channels: Vec<Vec<i64>>,
     storage: DecompositionStorage<'a>,
 }
 
@@ -114,15 +129,22 @@ impl DecoderContext<'_> {
         self.storage.reset();
 
         self.channel_data.clear();
+        self.exact_channels.clear();
         let sample_count = (header.size_data.image_width() as usize)
             .checked_mul(header.size_data.image_height() as usize)
             .ok_or(ValidationError::ImageTooLarge)?;
         // TODO: SIMD Buffers should be reused across runs!
         for info in &initial_tile.component_infos {
+            // An exact decode keeps its samples in `exact_channels`, so its
+            // float buffers stay empty.
+            let float_count = if self.exact { 0 } else { sample_count };
             self.channel_data.push(ComponentData {
-                container: SimdBuffer::zeros(sample_count),
+                container: SimdBuffer::zeros(float_count),
                 bit_depth: info.size_info.precision,
             });
+            if self.exact {
+                self.exact_channels.push(alloc::vec![0; sample_count]);
+            }
         }
 
         Ok(())
@@ -135,6 +157,7 @@ fn decode_tile<'a, 'b>(
     progression_iterator: Box<dyn Iterator<Item = ProgressionData> + '_>,
     tile_ctx: &mut TileDecodeContext,
     channel_data: &mut [ComponentData],
+    exact_channels: &mut [Vec<i64>],
     storage: &mut DecompositionStorage<'a>,
 ) -> Result<()> {
     storage.reset();
@@ -149,14 +172,37 @@ fn decode_tile<'a, 'b>(
 
     // Interleave bitplane decoding, IDWT, and storage for each component tile
     // so we can reuse the coefficient and IDWT buffers.
+    let exact = !exact_channels.is_empty();
+    if exact {
+        storage.exact_coefficients.clear();
+        storage
+            .exact_coefficients
+            .resize(storage.coefficients.len(), 0);
+    }
+
     for (idx, component_info) in header.component_infos.iter().enumerate() {
         if idx > 0 {
             let count = storage.tile_decompositions[idx].coefficient_count;
             storage.coefficients[..count].fill(0.0);
+            let exact_count = count.min(storage.exact_coefficients.len());
+            storage.exact_coefficients[..exact_count].fill(0);
         }
         // We then decode the bitplanes of each code block, yielding the
         // (possibly dequantized) coefficients of each code block.
         decode_component_tile_bit_planes(idx, tile, tile_ctx, storage, header)?;
+        if exact {
+            // Annex F's integer lifting and the same placement, in `i64`.
+            let (samples, rect) = exact::idwt(storage, idx, header);
+            store_samples(
+                tile,
+                header,
+                component_info,
+                &samples,
+                rect,
+                &mut exact_channels[idx],
+            );
+            continue;
+        }
         // Next, we apply the inverse discrete wavelet transform.
         idwt::apply(
             storage,
@@ -258,6 +304,8 @@ pub(crate) struct DecompositionStorage<'a> {
     pub(crate) precincts: Vec<Precinct>,
     pub(crate) tag_tree_nodes: Vec<TagNode>,
     pub(crate) coefficients: Vec<f32>,
+    /// The coefficients of an exact decode, indexed as [`Self::coefficients`].
+    pub(crate) exact_coefficients: Vec<i64>,
     pub(crate) sub_bands: Vec<SubBand>,
     pub(crate) decompositions: Vec<Decomposition>,
     pub(crate) tile_decompositions: Vec<TileDecompositions>,
@@ -290,7 +338,9 @@ pub(crate) struct TileDecodeContext {
     /// A scratch buffer used during IDWT.
     pub(crate) idwt_scratch_buffer: Vec<f32>,
     /// A reusable context for decoding code blocks.
-    pub(crate) bit_plane_decode_context: BitPlaneDecodeContext,
+    pub(crate) bit_plane_decode_context: BitPlaneDecodeContext<Narrow>,
+    /// The same for a sub-band whose bit-planes are more than [`Narrow`] holds.
+    pub(crate) wide_bit_plane_decode_context: BitPlaneDecodeContext<Wide>,
     /// Reusable buffers for decoding bitplanes.
     pub(crate) bit_plane_decode_buffers: BitPlaneDecodeBuffers,
 }
@@ -347,6 +397,10 @@ fn decode_sub_band_bitplanes(
     let quantised =
         component_info.quantization_info.quantization_style != QuantizationStyle::NoQuantization;
     let irreversible = component_info.wavelet_transform() == WaveletTransform::Irreversible97;
+    let exact = !storage.exact_coefficients.is_empty();
+    if exact && (quantised || irreversible) {
+        bail!(DecodingError::NotReversible);
+    }
     let dequantization_step = {
         if !quantised {
             1.0
@@ -394,38 +448,59 @@ fn decode_sub_band_bitplanes(
             .clone()
             .map(|idx| &storage.code_blocks[idx])
         {
-            bitplane::decode(
-                code_block,
-                sub_band.sub_band_type,
-                num_bitplanes,
-                &component_info.coding_style.parameters.code_block_style,
-                tile_ctx,
-                storage,
-                header.strict,
-            )?;
-
             // Turn the signs and magnitudes into singular coefficients and
             // copy them into the sub-band.
-
             let x_offset = code_block.rect.x0 - sub_band.rect.x0;
             let y_offset = code_block.rect.y0 - sub_band.rect.y0;
+            let stride = sub_band.rect.width() as usize;
+            let base_idx = y_offset as usize * stride + x_offset as usize;
 
-            let base_store = &mut storage.coefficients[sub_band.coefficients.clone()];
-            let mut base_idx = (y_offset * sub_band.rect.width()) as usize + x_offset as usize;
-
-            for (coefficients, coefficient_states) in
-                tile_ctx.bit_plane_decode_context.coefficient_rows()
-            {
-                let out_row = &mut base_store[base_idx..];
-
-                for ((output, coefficient), coefficient_state) in
-                    out_row.iter_mut().zip(coefficients).zip(coefficient_states)
-                {
-                    *output = coefficient.reconstructed(coefficient_state, irreversible);
-                    *output *= dequantization_step;
-                }
-
-                base_idx += sub_band.rect.width() as usize;
+            if u32::from(num_bitplanes) <= Narrow::BITS {
+                bitplane::decode(
+                    code_block,
+                    sub_band.sub_band_type,
+                    num_bitplanes,
+                    &component_info.coding_style.parameters.code_block_style,
+                    &mut tile_ctx.bit_plane_decode_context,
+                    &mut tile_ctx.bit_plane_decode_buffers,
+                    storage,
+                    header.strict,
+                )?;
+                store_code_block(
+                    &tile_ctx.bit_plane_decode_context,
+                    base_idx,
+                    stride,
+                    &mut storage.coefficients[sub_band.coefficients.clone()],
+                    storage
+                        .exact_coefficients
+                        .get_mut(sub_band.coefficients.clone())
+                        .unwrap_or_default(),
+                    irreversible,
+                    dequantization_step,
+                );
+            } else {
+                bitplane::decode(
+                    code_block,
+                    sub_band.sub_band_type,
+                    num_bitplanes,
+                    &component_info.coding_style.parameters.code_block_style,
+                    &mut tile_ctx.wide_bit_plane_decode_context,
+                    &mut tile_ctx.bit_plane_decode_buffers,
+                    storage,
+                    header.strict,
+                )?;
+                store_code_block(
+                    &tile_ctx.wide_bit_plane_decode_context,
+                    base_idx,
+                    stride,
+                    &mut storage.coefficients[sub_band.coefficients.clone()],
+                    storage
+                        .exact_coefficients
+                        .get_mut(sub_band.coefficients.clone())
+                        .unwrap_or_default(),
+                    irreversible,
+                    dequantization_step,
+                );
             }
         }
     }
@@ -433,11 +508,45 @@ fn decode_sub_band_bitplanes(
     Ok(())
 }
 
+/// Copy a decoded code-block's coefficients into its sub-band, from
+/// `base_idx` with `stride` samples a row: as integers where the decode is
+/// exact (`exact_store` is not empty), otherwise as floats times the
+/// dequantisation step.
+fn store_code_block<M: Magnitude>(
+    context: &BitPlaneDecodeContext<M>,
+    mut base_idx: usize,
+    stride: usize,
+    float_store: &mut [f32],
+    exact_store: &mut [i64],
+    irreversible: bool,
+    dequantization_step: f32,
+) {
+    for (coefficients, coefficient_states) in context.coefficient_rows() {
+        if exact_store.is_empty() {
+            let out_row = &mut float_store[base_idx..];
+            for ((output, coefficient), coefficient_state) in
+                out_row.iter_mut().zip(coefficients).zip(coefficient_states)
+            {
+                *output = coefficient.reconstructed(coefficient_state, irreversible);
+                *output *= dequantization_step;
+            }
+        } else {
+            let out_row = &mut exact_store[base_idx..];
+            for ((output, coefficient), coefficient_state) in
+                out_row.iter_mut().zip(coefficients).zip(coefficient_states)
+            {
+                *output = coefficient.reconstructed_exact(coefficient_state);
+            }
+        }
+        base_idx += stride;
+    }
+}
+
 fn apply_sign_shift(channel_data: &mut [ComponentData], component_infos: &[ComponentInfo]) {
     use crate::math::{Level, dispatch, f32x8};
 
     for (channel, component_info) in channel_data.iter_mut().zip(component_infos.iter()) {
-        let offset = (1_u32 << (component_info.size_info.precision - 1)) as f32;
+        let offset = crate::math::pow2i(i32::from(component_info.size_info.precision) - 1);
         dispatch!(Level::new(), simd => {
             let offset_v = f32x8::splat(simd, offset);
             for chunk in channel.container.chunks_exact_mut(8) {
@@ -455,8 +564,28 @@ fn store<'a>(
     channel_data: &mut ComponentData,
     component_info: &ComponentInfo,
 ) {
-    let idwt_output = &mut tile_ctx.idwt_output;
+    let idwt_output = &tile_ctx.idwt_output;
+    store_samples(
+        tile,
+        header,
+        component_info,
+        &idwt_output.coefficients,
+        idwt_output.rect,
+        &mut channel_data.container,
+    );
+}
 
+/// Copy a component tile's reconstructed samples, `input` covering
+/// `input_rect`, to their place in the component's `output`, the same for a
+/// float decode and an exact one.
+fn store_samples<T: Copy>(
+    tile: &Tile<'_>,
+    header: &Header<'_>,
+    component_info: &ComponentInfo,
+    input: &[T],
+    input_rect: super::rect::IntRect,
+    output: &mut [T],
+) {
     let component_tile = ComponentTile::new(tile, component_info);
     let resolution_tile = ResolutionTile::new(
         component_tile,
@@ -482,17 +611,15 @@ fn store<'a>(
         // with the actual tile rectangle. We also need to account for the
         // offset of the reference grid.
 
-        let skip_x = image_x_offset.saturating_sub(idwt_output.rect.x0);
-        let skip_y = image_y_offset.saturating_sub(idwt_output.rect.y0);
+        let skip_x = image_x_offset.saturating_sub(input_rect.x0);
+        let skip_y = image_y_offset.saturating_sub(input_rect.y0);
 
-        let input_row_iter = idwt_output
-            .coefficients
-            .chunks_exact(idwt_output.rect.width() as usize)
+        let input_row_iter = input
+            .chunks_exact(input_rect.width() as usize)
             .skip(skip_y as usize)
-            .take(idwt_output.rect.height() as usize);
+            .take(input_rect.height() as usize);
 
-        let output_row_iter = channel_data
-            .container
+        let output_row_iter = output
             .chunks_exact_mut(header.size_data.image_width() as usize)
             .skip(resolution_tile.rect.y0.saturating_sub(image_y_offset) as usize);
 
@@ -529,8 +656,7 @@ fn store<'a>(
                 let relative_x = (x - component_tile.rect.x0) as usize;
                 let reference_grid_x = (scale_x as u32 * x) / x_shrink_factor;
 
-                let sample = idwt_output.coefficients
-                    [relative_y * idwt_output.rect.width() as usize + relative_x];
+                let sample = input[relative_y * input_rect.width() as usize + relative_x];
 
                 for x_position in u32::max(reference_grid_x, x_offset)
                     ..u32::min(reference_grid_x + scale_x as u32, image_width + x_offset)
@@ -541,7 +667,7 @@ fn store<'a>(
                         let pos = (y_position - y_offset) as usize * image_width as usize
                             + (x_position - x_offset) as usize;
 
-                        channel_data.container[pos] = sample;
+                        output[pos] = sample;
                     }
                 }
             }

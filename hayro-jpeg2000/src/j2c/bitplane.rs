@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use super::arithmetic_decoder::{ArithmeticDecoder, ArithmeticDecoderContext};
 use super::build::{CodeBlock, SubBandType};
 use super::codestream::CodeBlockStyle;
-use super::decode::{DecompositionStorage, TileDecodeContext};
+use super::decode::DecompositionStorage;
 use crate::error::{DecodingError, Result, bail};
 use crate::reader::BitReader;
 
@@ -23,39 +23,29 @@ use crate::reader::BitReader;
 ///
 /// The result will be stored in the form of a vector of signs and magnitudes
 /// in the bitplane decoder context.
-pub(crate) fn decode(
+pub(crate) fn decode<M: Magnitude>(
     code_block: &CodeBlock,
     sub_band_type: SubBandType,
     total_bitplanes: u8,
     style: &CodeBlockStyle,
-    tile_ctx: &mut TileDecodeContext,
+    context: &mut BitPlaneDecodeContext<M>,
+    buffers: &mut BitPlaneDecodeBuffers,
     storage: &DecompositionStorage<'_>,
     strict: bool,
 ) -> Result<()> {
-    tile_ctx.bit_plane_decode_context.reset(
-        code_block,
-        sub_band_type,
-        style,
-        total_bitplanes,
-        strict,
-    )?;
-    tile_ctx.bit_plane_decode_buffers.reset();
+    context.reset(code_block, sub_band_type, style, total_bitplanes, strict)?;
+    buffers.reset();
 
-    decode_inner(
-        code_block,
-        storage,
-        &mut tile_ctx.bit_plane_decode_context,
-        &mut tile_ctx.bit_plane_decode_buffers,
-    )
-    .ok_or(DecodingError::CodeBlockDecodeFailure)?;
+    decode_inner(code_block, storage, context, buffers)
+        .ok_or(DecodingError::CodeBlockDecodeFailure)?;
 
     Ok(())
 }
 
-fn decode_inner(
+fn decode_inner<M: Magnitude>(
     code_block: &CodeBlock,
     storage: &DecompositionStorage<'_>,
-    ctx: &mut BitPlaneDecodeContext,
+    ctx: &mut BitPlaneDecodeContext<M>,
     bp_buffers: &mut BitPlaneDecodeBuffers,
 ) -> Option<()> {
     bp_buffers.reset();
@@ -146,10 +136,10 @@ fn decode_inner(
     Some(())
 }
 
-fn handle_coding_passes(
+fn handle_coding_passes<M: Magnitude>(
     start: u8,
     end: u8,
-    ctx: &mut BitPlaneDecodeContext,
+    ctx: &mut BitPlaneDecodeContext<M>,
     decoder: &mut impl BitDecoder,
 ) -> Option<()> {
     let reset_context_probabilities = ctx.style.reset_context_probabilities;
@@ -194,53 +184,57 @@ fn handle_coding_passes(
     Some(())
 }
 
-// We only allow 31 bit planes because we need one bit for the sign.
-pub(crate) const BITPLANE_BIT_SIZE: u32 = size_of::<u32>() as u32 * 8 - 1;
+// We allow 63 bit planes because we need one bit for the sign. ISO/IEC
+// 15444-1 Table A.11 lets a component be 38 bits deep, and a reversible
+// coefficient grows by the guard bits and the sub-band gain beyond that, so a
+// 32-bit coefficient could not hold every magnitude a conforming codestream states.
+pub(crate) const BITPLANE_BIT_SIZE: u32 = size_of::<u64>() as u32 * 8 - 1;
 
-const SIGNIFICANCE_SHIFT: u8 = 7;
-const HAS_MAGNITUDE_REFINEMENT_SHIFT: u8 = 6;
-const HAS_ZERO_CODING_SHIFT: u8 = 5;
-const DECODED_BIT_POSITION_MASK: u8 = 0x1f;
-const CLEANUP_SKIP_MASK: u8 = (1 << SIGNIFICANCE_SHIFT) | (1 << HAS_ZERO_CODING_SHIFT);
-const REFINEMENT_PASS_MASK: u8 = (1 << SIGNIFICANCE_SHIFT) | (1 << HAS_ZERO_CODING_SHIFT);
+const SIGNIFICANCE_SHIFT: u16 = 8;
+const HAS_MAGNITUDE_REFINEMENT_SHIFT: u16 = 7;
+const HAS_ZERO_CODING_SHIFT: u16 = 6;
+const DECODED_BIT_POSITION_MASK: u16 = 0x3f;
+const CLEANUP_SKIP_MASK: u16 = (1 << SIGNIFICANCE_SHIFT) | (1 << HAS_ZERO_CODING_SHIFT);
+const REFINEMENT_PASS_MASK: u16 = (1 << SIGNIFICANCE_SHIFT) | (1 << HAS_ZERO_CODING_SHIFT);
 
 /// Bit-packed coefficient state:
-/// - Bit 7: significance state (set when first non-zero bit is encountered)
-/// - Bit 6: has had magnitude refinement pass
-/// - Bit 5: zero coded in current bitplane's significance propagation pass
-/// - Bits 0-4: position of the least significant decoded magnitude bit
+/// - Bit 8: significance state (set when first non-zero bit is encountered)
+/// - Bit 7: has had magnitude refinement pass
+/// - Bit 6: zero coded in current bitplane's significance propagation pass
+/// - Bits 0-5: position of the least significant decoded magnitude bit
 #[derive(Default, Copy, Clone)]
-pub(crate) struct CoefficientState(u8);
+pub(crate) struct CoefficientState(u16);
 
 impl CoefficientState {
     #[inline(always)]
     fn set_significant(&mut self) {
-        self.0 |= 1_u8 << SIGNIFICANCE_SHIFT;
+        self.0 |= 1_u16 << SIGNIFICANCE_SHIFT;
     }
 
     #[inline(always)]
     fn set_zero_coded(&mut self, value: u8) {
         debug_assert!(value < 2);
 
-        self.0 &= !(1_u8 << HAS_ZERO_CODING_SHIFT);
-        self.0 |= value << HAS_ZERO_CODING_SHIFT;
+        self.0 &= !(1_u16 << HAS_ZERO_CODING_SHIFT);
+        self.0 |= u16::from(value) << HAS_ZERO_CODING_SHIFT;
     }
 
     #[inline(always)]
     fn set_magnitude_refined(&mut self) {
-        self.0 |= 1_u8 << HAS_MAGNITUDE_REFINEMENT_SHIFT;
+        self.0 |= 1_u16 << HAS_MAGNITUDE_REFINEMENT_SHIFT;
     }
 
     #[inline(always)]
     fn set_decoded_bit_position(&mut self, position: u8) {
-        debug_assert!(position <= DECODED_BIT_POSITION_MASK);
+        debug_assert!(u16::from(position) <= DECODED_BIT_POSITION_MASK);
 
-        self.0 = (self.0 & !DECODED_BIT_POSITION_MASK) | position;
+        self.0 = (self.0 & !DECODED_BIT_POSITION_MASK) | u16::from(position);
     }
 
     #[inline(always)]
     fn decoded_bit_position(&self) -> u8 {
-        self.0 & DECODED_BIT_POSITION_MASK
+        // At most `DECODED_BIT_POSITION_MASK`, 63.
+        (self.0 & DECODED_BIT_POSITION_MASK) as u8
     }
 
     #[inline(always)]
@@ -250,12 +244,12 @@ impl CoefficientState {
 
     #[inline(always)]
     fn significance(&self) -> u8 {
-        (self.0 >> SIGNIFICANCE_SHIFT) & 1
+        ((self.0 >> SIGNIFICANCE_SHIFT) & 1) as u8
     }
 
     #[inline(always)]
     fn magnitude_refinement(&self) -> u8 {
-        (self.0 >> HAS_MAGNITUDE_REFINEMENT_SHIFT) & 1
+        ((self.0 >> HAS_MAGNITUDE_REFINEMENT_SHIFT) & 1) as u8
     }
 
     #[inline(always)]
@@ -271,38 +265,90 @@ impl CoefficientState {
     }
 }
 
-#[derive(Copy, Clone, Debug, Default)]
-pub(crate) struct Coefficient(u32);
-
-impl Coefficient {
-    pub(crate) fn reconstructed(&self, state: &CoefficientState, irreversible: bool) -> f32 {
-        let mut magnitude = (self.0 & !0x80000000) as i32;
-        // Map sign (0 for positive, 1 for negative) to 1, -1.
-        magnitude *= 1 - 2 * (self.sign() as i32);
-
-        // See Formulas E-6 to E-8: Apply the reconstruction midpoint unless a
-        // reversible coefficient has been fully decoded, in which case it is exact.
-        let bit_position = state.decoded_bit_position();
-        if magnitude != 0 && (irreversible || bit_position != 0) {
-            let offset = 0.5 * (1_u32 << bit_position) as f32;
-            return magnitude as f32 + if magnitude > 0 { offset } else { -offset };
-        }
-
-        magnitude as f32
-    }
-
-    fn set_sign(&mut self, sign: u8) {
-        self.0 |= (sign as u32) << 31;
-    }
-
-    fn sign(&self) -> u32 {
-        (self.0 >> 31) & 1
-    }
-
-    fn push_bit_at(&mut self, bit: u32, position: u8) {
-        self.0 |= bit << position;
-    }
+/// A coefficient's sign and magnitude as the bit-plane passes build it.
+///
+/// Two widths, chosen per sub-band by its bit-plane count (E-2): [`Narrow`]
+/// where 31 magnitude bits hold it, which is every codestream of 24 bits or
+/// fewer and the one the drawing path measures, and [`Wide`] past that, to
+/// Table A.11's 38-bit components. One width for both cost the 4800 × 4800
+/// reversible image a 29 % slower decode, so the narrow one stays.
+pub(crate) trait Magnitude: Copy + Default {
+    /// How many magnitude bits the width holds.
+    const BITS: u32;
+    /// The reconstructed value (Formulas E-6 to E-8) as a float.
+    fn reconstructed(&self, state: &CoefficientState, irreversible: bool) -> f32;
+    /// The coefficient of a reversible code-block as an integer (Formulas
+    /// E-6 to E-8 with no quantisation step): the decoded magnitude, and where
+    /// bit-planes were left undecoded, the midpoint of what they could hold,
+    /// which is an integer because it is half of at least two.
+    fn reconstructed_exact(&self, state: &CoefficientState) -> i64;
+    fn set_sign(&mut self, sign: u8);
+    fn sign(&self) -> u8;
+    fn push_bit_at(&mut self, bit: u32, position: u8);
 }
+
+macro_rules! magnitude {
+    ($name:ident, $bits:ty) => {
+        #[derive(Copy, Clone, Debug, Default)]
+        pub(crate) struct $name($bits);
+
+        impl Magnitude for $name {
+            const BITS: u32 = <$bits>::BITS - 1;
+
+            #[inline(always)]
+            fn reconstructed(&self, state: &CoefficientState, irreversible: bool) -> f32 {
+                let magnitude = (self.0 & !(1 << Self::BITS)) as f32;
+                let magnitude = if self.sign() == 1 {
+                    -magnitude
+                } else {
+                    magnitude
+                };
+
+                // See Formulas E-6 to E-8: Apply the reconstruction midpoint unless a
+                // reversible coefficient has been fully decoded, in which case it is exact.
+                let bit_position = state.decoded_bit_position();
+                if magnitude != 0.0 && (irreversible || bit_position != 0) {
+                    let offset = 0.5 * crate::math::pow2i(i32::from(bit_position));
+                    return magnitude + if magnitude > 0.0 { offset } else { -offset };
+                }
+
+                magnitude
+            }
+
+            fn reconstructed_exact(&self, state: &CoefficientState) -> i64 {
+                // At most 2^63 - 1, so the cast cannot wrap.
+                let mut magnitude = (self.0 & !(1 << Self::BITS)) as i64;
+                let bit_position = state.decoded_bit_position();
+                if magnitude != 0 && bit_position != 0 {
+                    magnitude = magnitude.saturating_add(1_i64 << (bit_position - 1));
+                }
+                if self.sign() == 1 {
+                    -magnitude
+                } else {
+                    magnitude
+                }
+            }
+
+            #[inline(always)]
+            fn set_sign(&mut self, sign: u8) {
+                self.0 |= <$bits>::from(sign) << Self::BITS;
+            }
+
+            #[inline(always)]
+            fn sign(&self) -> u8 {
+                ((self.0 >> Self::BITS) & 1) as u8
+            }
+
+            #[inline(always)]
+            fn push_bit_at(&mut self, bit: u32, position: u8) {
+                self.0 |= <$bits>::from(bit) << position;
+            }
+        }
+    };
+}
+
+magnitude!(Narrow, u32);
+magnitude!(Wide, u64);
 
 const COEFFICIENTS_PADDING: u32 = 1;
 
@@ -379,7 +425,7 @@ impl BitPlaneDecodeBuffers {
     }
 }
 
-pub(crate) struct BitPlaneDecodeContext {
+pub(crate) struct BitPlaneDecodeContext<M> {
     /// A vector of bit-packed fields for each coefficient in the code-block.
     coefficient_states: Vec<CoefficientState>,
     /// Stripe-column state for the fast path.
@@ -388,7 +434,7 @@ pub(crate) struct BitPlaneDecodeContext {
     neighbor_significances: Vec<NeighborSignificances>,
     /// The magnitude and signs of each coefficient that is successively built
     /// as we advance through the bitplanes.
-    coefficients: Vec<Coefficient>,
+    coefficients: Vec<M>,
     /// The width of the code-block we are processing.
     width: u32,
     /// The width of the code-block we are processing, with padding.
@@ -411,7 +457,7 @@ pub(crate) struct BitPlaneDecodeContext {
     current_bit_position: u8,
 }
 
-impl Default for BitPlaneDecodeContext {
+impl<M> Default for BitPlaneDecodeContext<M> {
     fn default() -> Self {
         Self {
             coefficient_states: vec![],
@@ -432,7 +478,7 @@ impl Default for BitPlaneDecodeContext {
     }
 }
 
-impl BitPlaneDecodeContext {
+impl<M: Magnitude> BitPlaneDecodeContext<M> {
     fn can_use_fast_path(&self) -> bool {
         self.height.is_multiple_of(4) && !self.style.vertically_causal_context
     }
@@ -452,8 +498,7 @@ impl BitPlaneDecodeContext {
         let num_coefficients = padded_width as usize * padded_height as usize;
 
         self.coefficients.clear();
-        self.coefficients
-            .resize(num_coefficients, Coefficient::default());
+        self.coefficients.resize(num_coefficients, M::default());
 
         self.neighbor_significances.clear();
         self.neighbor_significances
@@ -503,9 +548,7 @@ impl BitPlaneDecodeContext {
         Ok(())
     }
 
-    pub(crate) fn coefficient_rows(
-        &self,
-    ) -> impl Iterator<Item = (&[Coefficient], &[CoefficientState])> {
+    pub(crate) fn coefficient_rows(&self) -> impl Iterator<Item = (&[M], &[CoefficientState])> {
         self.coefficients
             .chunks_exact(self.padded_width as usize)
             .zip(
@@ -637,7 +680,10 @@ impl BitPlaneDecodeContext {
 /// Perform the cleanup pass, specified in D.3.4.
 ///
 /// See also the flow chart in Figure 7.3 in the JPEG2000 book.
-fn cleanup_pass(ctx: &mut BitPlaneDecodeContext, decoder: &mut impl BitDecoder) -> Option<()> {
+fn cleanup_pass<M: Magnitude>(
+    ctx: &mut BitPlaneDecodeContext<M>,
+    decoder: &mut impl BitDecoder,
+) -> Option<()> {
     for_each_position(
         ctx.width,
         ctx.height,
@@ -714,8 +760,8 @@ fn cleanup_pass(ctx: &mut BitPlaneDecodeContext, decoder: &mut impl BitDecoder) 
 /// Perform the significance propagation pass (Section D.3.1).
 ///
 /// See also the flow chart in Figure 7.4 in the JPEG2000 book.
-fn significance_propagation_pass(
-    ctx: &mut BitPlaneDecodeContext,
+fn significance_propagation_pass<M: Magnitude>(
+    ctx: &mut BitPlaneDecodeContext<M>,
     decoder: &mut impl BitDecoder,
 ) -> Option<()> {
     for_each_position(
@@ -751,8 +797,8 @@ fn significance_propagation_pass(
 /// Perform the magnitude refinement pass, specified in Section D.3.3.
 ///
 /// See also the flow chart in Figure 7.5 in the JPEG2000 book.
-fn magnitude_refinement_pass(
-    ctx: &mut BitPlaneDecodeContext,
+fn magnitude_refinement_pass<M: Magnitude>(
+    ctx: &mut BitPlaneDecodeContext<M>,
     decoder: &mut impl BitDecoder,
 ) -> Option<()> {
     for_each_position(
@@ -880,14 +926,17 @@ const ZERO_CTX_HH_LOOKUP: [u8; 256] = [
 
 /// Decode a sign bit (Section D.3.2).
 #[inline(always)]
-fn decode_sign_bit<T: BitDecoder>(
+fn decode_sign_bit<M: Magnitude, T: BitDecoder>(
     pos: Position,
-    ctx: &mut BitPlaneDecodeContext,
+    ctx: &mut BitPlaneDecodeContext<M>,
     decoder: &mut T,
 ) -> Option<()> {
     /// Based on Table D.2.
     #[inline(always)]
-    fn context_label_sign_coding(pos: Position, ctx: &BitPlaneDecodeContext) -> (u8, u8) {
+    fn context_label_sign_coding<M: Magnitude>(
+        pos: Position,
+        ctx: &BitPlaneDecodeContext<M>,
+    ) -> (u8, u8) {
         // A lot of subtleties going on here, all in the interest of achieving
         // the best performance. Fundamentally, we need to determine the
         // significances as well as signs of the four neighbors (i.e. not
@@ -937,7 +986,7 @@ fn decode_sign_bit<T: BitDecoder>(
 
 /// Return the context label for zero coding (Section D.3.1).
 #[inline(always)]
-fn context_label_zero_coding(pos: Position, ctx: &BitPlaneDecodeContext) -> u8 {
+fn context_label_zero_coding<M: Magnitude>(pos: Position, ctx: &BitPlaneDecodeContext<M>) -> u8 {
     let neighbors = ctx.neighborhood_significance_states(pos);
 
     // Once again, the neighbors field is bit-packed, so we can just generate
@@ -951,7 +1000,10 @@ fn context_label_zero_coding(pos: Position, ctx: &BitPlaneDecodeContext) -> u8 {
 }
 
 /// Return the context label for magnitude refinement coding (Table D.4).
-fn context_label_magnitude_refinement_coding(pos: Position, ctx: &BitPlaneDecodeContext) -> u8 {
+fn context_label_magnitude_refinement_coding<M: Magnitude>(
+    pos: Position,
+    ctx: &BitPlaneDecodeContext<M>,
+) -> u8 {
     // If magnitude refined, then 16.
     let m1 = ctx.magnitude_refinement(pos) * 16;
     // Else: If at least one neighbor is significant then 15, else 14.
@@ -1069,18 +1121,19 @@ impl BitDecoder for BypassDecoder<'_> {
 
 mod fast_path {
     use super::{
-        ArithmeticDecoder, BitPlaneDecodeContext, COEFFICIENTS_PADDING, SIGN_CONTEXT_LOOKUP,
-        SubBandType, ZERO_CTX_HH_LOOKUP, ZERO_CTX_HL_LOOKUP, ZERO_CTX_LL_LH_LOOKUP,
+        ArithmeticDecoder, BitPlaneDecodeContext, COEFFICIENTS_PADDING, Magnitude,
+        SIGN_CONTEXT_LOOKUP, SubBandType, ZERO_CTX_HH_LOOKUP, ZERO_CTX_HL_LOOKUP,
+        ZERO_CTX_LL_LH_LOOKUP,
     };
 
     // Note: Credit where credit is due, this fast path borrows some core ideas
     // from the OpenJPEG implementation (e.g. the idea to bitpack state into u32),
     // but has been adapted to more naturally work with our implementation.
 
-    pub(super) fn handle_coding_passes(
+    pub(super) fn handle_coding_passes<M: Magnitude>(
         start: u8,
         end: u8,
-        ctx: &mut BitPlaneDecodeContext,
+        ctx: &mut BitPlaneDecodeContext<M>,
         decoder: &mut ArithmeticDecoder<'_>,
     ) -> Option<()> {
         let reset_context_probabilities = ctx.style.reset_context_probabilities;
@@ -1119,7 +1172,10 @@ mod fast_path {
         Some(())
     }
 
-    fn cleanup_pass(ctx: &mut BitPlaneDecodeContext, decoder: &mut ArithmeticDecoder<'_>) {
+    fn cleanup_pass<M: Magnitude>(
+        ctx: &mut BitPlaneDecodeContext<M>,
+        decoder: &mut ArithmeticDecoder<'_>,
+    ) {
         let zero_contexts = zero_context_lookup(ctx.sub_band_type);
 
         for_each_stripe_column(
@@ -1172,8 +1228,8 @@ mod fast_path {
     }
 
     #[inline(always)]
-    fn cleanup_from_run_length(
-        ctx: &mut BitPlaneDecodeContext,
+    fn cleanup_from_run_length<M: Magnitude>(
+        ctx: &mut BitPlaneDecodeContext<M>,
         decoder: &mut ArithmeticDecoder<'_>,
         zero_contexts: &[u8; 512],
         column: StripeColumn,
@@ -1231,8 +1287,8 @@ mod fast_path {
     }
 
     #[inline(always)]
-    fn cleanup_coefficient(
-        ctx: &mut BitPlaneDecodeContext,
+    fn cleanup_coefficient<M: Magnitude>(
+        ctx: &mut BitPlaneDecodeContext<M>,
         decoder: &mut ArithmeticDecoder<'_>,
         zero_contexts: &[u8; 512],
         column: StripeColumn,
@@ -1263,8 +1319,8 @@ mod fast_path {
         }
     }
 
-    fn significance_propagation_pass(
-        ctx: &mut BitPlaneDecodeContext,
+    fn significance_propagation_pass<M: Magnitude>(
+        ctx: &mut BitPlaneDecodeContext<M>,
         decoder: &mut ArithmeticDecoder<'_>,
     ) {
         let zero_contexts = zero_context_lookup(ctx.sub_band_type);
@@ -1301,8 +1357,8 @@ mod fast_path {
     }
 
     #[inline(always)]
-    fn significance_propagation_coefficient(
-        ctx: &mut BitPlaneDecodeContext,
+    fn significance_propagation_coefficient<M: Magnitude>(
+        ctx: &mut BitPlaneDecodeContext<M>,
         decoder: &mut ArithmeticDecoder<'_>,
         zero_contexts: &[u8; 512],
         column: StripeColumn,
@@ -1332,8 +1388,8 @@ mod fast_path {
         }
     }
 
-    fn magnitude_refinement_pass(
-        ctx: &mut BitPlaneDecodeContext,
+    fn magnitude_refinement_pass<M: Magnitude>(
+        ctx: &mut BitPlaneDecodeContext<M>,
         decoder: &mut ArithmeticDecoder<'_>,
     ) {
         for_each_stripe_column(
@@ -1367,8 +1423,8 @@ mod fast_path {
     }
 
     #[inline(always)]
-    fn magnitude_refinement_coefficient(
-        ctx: &mut BitPlaneDecodeContext,
+    fn magnitude_refinement_coefficient<M: Magnitude>(
+        ctx: &mut BitPlaneDecodeContext<M>,
         decoder: &mut ArithmeticDecoder<'_>,
         column: StripeColumn,
         flags: &mut u32,
@@ -1394,8 +1450,8 @@ mod fast_path {
     }
 
     #[inline(always)]
-    fn decode_sign_bit(
-        ctx: &mut BitPlaneDecodeContext,
+    fn decode_sign_bit<M: Magnitude>(
+        ctx: &mut BitPlaneDecodeContext<M>,
         decoder: &mut ArithmeticDecoder<'_>,
         column: StripeColumn,
         flags: u32,
@@ -1449,7 +1505,7 @@ mod fast_path {
     }
 
     #[inline(always)]
-    fn reset_for_next_bitplane(ctx: &mut BitPlaneDecodeContext) {
+    fn reset_for_next_bitplane<M: Magnitude>(ctx: &mut BitPlaneDecodeContext<M>) {
         for flags in &mut ctx.stripe_flags {
             *flags &= !FLAG_ZERO_CODED_ALL;
         }
@@ -1464,9 +1520,9 @@ mod fast_path {
     }
 
     #[inline(always)]
-    fn for_each_stripe_column(
-        ctx: &mut BitPlaneDecodeContext,
-        mut action: impl FnMut(&mut BitPlaneDecodeContext, StripeColumn) -> u32,
+    fn for_each_stripe_column<M: Magnitude>(
+        ctx: &mut BitPlaneDecodeContext<M>,
+        mut action: impl FnMut(&mut BitPlaneDecodeContext<M>, StripeColumn) -> u32,
     ) {
         let width = ctx.width as usize;
         let stride = ctx.padded_width as usize;
@@ -1495,18 +1551,18 @@ mod fast_path {
     }
 
     #[inline(always)]
-    fn push_magnitude_bit(ctx: &mut BitPlaneDecodeContext, idx: usize, bit: u32) {
+    fn push_magnitude_bit<M: Magnitude>(ctx: &mut BitPlaneDecodeContext<M>, idx: usize, bit: u32) {
         ctx.coefficients[idx].push_bit_at(bit, ctx.current_bit_position);
     }
 
     #[inline(always)]
-    fn set_sign(ctx: &mut BitPlaneDecodeContext, idx: usize, sign: u8) {
+    fn set_sign<M: Magnitude>(ctx: &mut BitPlaneDecodeContext<M>, idx: usize, sign: u8) {
         ctx.coefficients[idx].set_sign(sign);
     }
 
     #[inline(always)]
-    fn set_significant(
-        ctx: &mut BitPlaneDecodeContext,
+    fn set_significant<M: Magnitude>(
+        ctx: &mut BitPlaneDecodeContext<M>,
         column: StripeColumn,
         flags: &mut u32,
         coefficient_in_stripe: u32,

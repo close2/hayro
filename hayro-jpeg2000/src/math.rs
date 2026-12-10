@@ -484,10 +484,12 @@ pub(crate) fn round_f32(x: f32) -> f32 {
 
 #[inline(always)]
 pub(crate) fn pow2i(exp: i32) -> f32 {
+    // A shift of a `u64`, so that every exponent a 38-bit component's
+    // reconstruction needs (ISO/IEC 15444-1 Table A.11) is in range.
     if exp >= 0 {
-        (1_u32 << exp) as f32
+        (1_u64 << exp) as f32
     } else {
-        1.0 / (1_u32 << -exp) as f32
+        1.0 / (1_u64 << -exp) as f32
     }
 }
 

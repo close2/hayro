@@ -91,7 +91,7 @@ pub use error::{
     ColorError, DecodeError, DecodingError, FormatError, MarkerError, Result, TileError,
     ValidationError,
 };
-pub use j2c::{ComponentData, DecoderContext};
+pub use j2c::{ComponentData, DecoderContext, ExactComponent};
 pub use jp2::DecodedImage;
 
 #[cfg(feature = "image")]
@@ -201,6 +201,7 @@ impl<'a> Image<'a> {
         decoder_context: &'b mut DecoderContext<'a>,
     ) -> Result<DecodedImage<'b>> {
         let settings = &self.settings;
+        decoder_context.exact = false;
         j2c::decode(self.codestream, &self.header, decoder_context)?;
         let mut decoded_image = DecodedImage {
             decoded_components: &mut decoder_context.channel_data,
@@ -240,6 +241,125 @@ impl<'a> Image<'a> {
 
         Ok(decoded_image)
     }
+}
+
+impl<'a> Image<'a> {
+    /// Decode the image's components as the integers its codestream states,
+    /// exactly, at any depth ISO/IEC 15444-1 allows (Table A.11: 1 to 38 bits).
+    ///
+    /// [`Image::decode`] carries every sample in an `f32`, whose integers are
+    /// exact to 2^24 only. This carries them in `i64` through the reversible
+    /// path, which the standard defines on integers throughout: Formulas E-6
+    /// to E-8 with no quantisation, Annex F's 5-3 reversible filter, G.2's
+    /// reversible component transformation and G.1.2's DC level shift. So it
+    /// decodes only what that path covers, and refuses the rest:
+    ///
+    /// - every component must be reversible — unquantised and under the 5-3
+    ///   filter ([`DecodingError::NotReversible`]);
+    /// - the decode must be at full resolution
+    ///   ([`DecodingError::ExactAtReducedResolution`]).
+    ///
+    /// A palette is resolved where [`DecodeSettings::resolve_palette_indices`]
+    /// says so, and an index outside it is an error rather than clamped; the
+    /// channels are ordered by the channel definition box as [`Image::decode`]
+    /// orders them. No colour conversion is applied: the samples are the
+    /// codestream's, in [`Image::color_space`].
+    pub fn decode_exact(
+        &'a self,
+        decoder_context: &mut DecoderContext<'a>,
+    ) -> Result<Vec<ExactComponent>> {
+        if self.header.skipped_resolution_levels != 0 {
+            bail!(DecodingError::ExactAtReducedResolution);
+        }
+
+        decoder_context.exact = true;
+        let decoded = j2c::decode(self.codestream, &self.header, decoder_context);
+        decoder_context.exact = false;
+        decoded?;
+
+        let mut components: Vec<ExactComponent> =
+            core::mem::take(&mut decoder_context.exact_channels)
+                .into_iter()
+                .zip(&self.header.component_infos)
+                .map(|(samples, info)| ExactComponent {
+                    samples,
+                    bit_depth: info.size_info.precision,
+                })
+                .collect();
+
+        if self.settings.resolve_palette_indices {
+            components = resolve_palette_indices_exact(components, &self.boxes)?;
+        }
+
+        if let Some(cdef) = &self.boxes.channel_definition {
+            // Ordered as `decode` orders them, by the channel association.
+            let mut associated = components
+                .into_iter()
+                .zip(
+                    cdef.channel_definitions
+                        .iter()
+                        .map(|c| match c._association {
+                            ChannelAssociation::WholeImage => u16::MAX,
+                            ChannelAssociation::Colour(c) => c,
+                        }),
+                )
+                .collect::<Vec<_>>();
+            associated.sort_by_key(|c| c.1);
+            components = associated.into_iter().map(|c| c.0).collect();
+        }
+
+        Ok(components)
+    }
+}
+
+/// [`resolve_palette_indices`] for an exact decode: the palette's integers,
+/// and an index outside the palette refused, because a lossless decode states
+/// its indices exactly.
+fn resolve_palette_indices_exact(
+    components: Vec<ExactComponent>,
+    boxes: &ImageBoxes,
+) -> Result<Vec<ExactComponent>> {
+    let Some(palette) = boxes.palette.as_ref() else {
+        return Ok(components);
+    };
+    let mapping = boxes
+        .component_mapping
+        .as_ref()
+        .ok_or(ColorError::PaletteResolutionFailed)?;
+
+    let mut resolved = Vec::with_capacity(mapping.entries.len());
+    for entry in &mapping.entries {
+        let component = components
+            .get(entry.component_index as usize)
+            .ok_or(ColorError::PaletteResolutionFailed)?;
+        match entry.mapping_type {
+            ComponentMappingType::Direct => resolved.push(component.clone()),
+            ComponentMappingType::Palette { column } => {
+                let column_idx = column as usize;
+                let column_info = palette
+                    .columns
+                    .get(column_idx)
+                    .ok_or(ColorError::PaletteResolutionFailed)?;
+                let samples = component
+                    .samples
+                    .iter()
+                    .map(|&index| {
+                        let value = usize::try_from(index)
+                            .ok()
+                            .and_then(|index| palette.map(index, column_idx))
+                            .ok_or(ColorError::PaletteResolutionFailed)?;
+                        i64::try_from(value).map_err(|_| ColorError::PaletteResolutionFailed)
+                    })
+                    .collect::<core::result::Result<Vec<_>, _>>()?;
+                resolved.push(ExactComponent {
+                    samples,
+                    bit_depth: column_info.bit_depth,
+                });
+            }
+        }
+    }
+
+    Ok(resolved)
 }
 
 pub(crate) fn resolve_alpha_and_color_space(
@@ -480,7 +600,7 @@ fn interleave_and_convert(image: &DecodedImage<'_>, buf: &mut [u8]) {
         for sample in 0..max_len {
             for channel in components.iter() {
                 *output_iter.next().unwrap() = math::round_f32(
-                    (channel.container[sample] / ((1_u32 << channel.bit_depth) - 1) as f32)
+                    (channel.container[sample] / (math::pow2i(i32::from(channel.bit_depth)) - 1.0))
                         * mul_factor,
                 ) as u8;
             }
@@ -648,6 +768,12 @@ fn cielab_to_rgb<S: Simd>(
         bail!(ColorError::LabConversionFailed);
     }
 
+    // T.801 M.11.7.4 states the offsets in four bytes, so a deeper component
+    // has no offset the box could state.
+    if bit_depth > 31 || prec0 > 31 || prec1 > 31 || prec2 > 31 {
+        bail!(ColorError::LabConversionFailed);
+    }
+
     let rl = lab.rl.unwrap_or(100);
     let ra = lab.ra.unwrap_or(170);
     let rb = lab.rb.unwrap_or(200);
@@ -717,7 +843,7 @@ fn ycck_to_cmyk<S: Simd>(simd: S, components: &mut [ComponentData], bit_depth: u
     // Convert YCbCr to CMY, preserving K (T.801, Table M.25).
     sycc_to_rgb(simd, components, bit_depth)?;
 
-    let max_value = ((1_u32 << bit_depth) - 1) as f32;
+    let max_value = math::pow2i(i32::from(bit_depth)) - 1.0;
     let max_v = f32x8::splat(simd, max_value);
 
     for component in components.iter_mut().take(3) {
@@ -734,8 +860,8 @@ fn ycck_to_cmyk<S: Simd>(simd: S, components: &mut [ComponentData], bit_depth: u
 }
 
 fn sycc_to_rgb<S: Simd>(simd: S, components: &mut [ComponentData], bit_depth: u8) -> Result<()> {
-    let offset = (1_u32 << (bit_depth as u32 - 1)) as f32;
-    let max_value = ((1_u32 << bit_depth as u32) - 1) as f32;
+    let offset = math::pow2i(i32::from(bit_depth) - 1);
+    let max_value = math::pow2i(i32::from(bit_depth)) - 1.0;
 
     let (head, _) = components
         .split_at_mut_checked(3)

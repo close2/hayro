@@ -4,7 +4,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::DecodeSettings;
-use super::bitplane::BITPLANE_BIT_SIZE;
 use super::build::SubBandType;
 use crate::error::{MarkerError, Result, ValidationError, bail, err};
 use crate::reader::BitReader;
@@ -34,6 +33,9 @@ pub(crate) struct PpmMarkerData<'a> {
 pub(crate) struct PpmPacket<'a> {
     pub(crate) data: &'a [u8],
 }
+
+/// The deepest component ISO/IEC 15444-1 Table A.11 lets `Ssiz` state.
+pub(crate) const MAX_PRECISION: u8 = 38;
 
 pub(crate) fn read_header<'a>(
     reader: &mut BitReader<'a>,
@@ -617,8 +619,9 @@ fn size_marker_inner(reader: &mut BitReader<'_>) -> Option<SizeData> {
         // openjpeg and others just accept it as is, so let's do the same.
         let _is_signed = (ssiz & 0x80) != 0;
 
-        // In theory up to 38 is allowed, but we don't support more than that.
-        if precision as u32 > BITPLANE_BIT_SIZE {
+        // Table A.11: `Ssiz` states 1 to 38 bits, and every value past that is
+        // reserved.
+        if precision > MAX_PRECISION {
             return None;
         }
 
