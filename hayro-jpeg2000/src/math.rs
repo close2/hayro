@@ -493,6 +493,16 @@ pub(crate) fn pow2i(exp: i32) -> f32 {
     }
 }
 
+/// `2^exp` as an `f64`, exact for every exponent from -63 to 63, which
+/// covers each step and offset ISO/IEC 15444-1 Table A.11's depths need.
+pub(crate) fn pow2i_f64(exp: i32) -> f64 {
+    if exp >= 0 {
+        (1_u64 << exp) as f64
+    } else {
+        1.0 / (1_u64 << -exp) as f64
+    }
+}
+
 #[inline(always)]
 #[cfg_attr(feature = "simd", allow(dead_code))]
 pub(crate) fn min_f32(a: f32, b: f32) -> f32 {

@@ -282,6 +282,11 @@ pub(crate) trait Magnitude: Copy + Default {
     /// bit-planes were left undecoded, the midpoint of what they could hold,
     /// which is an integer because it is half of at least two.
     fn reconstructed_exact(&self, state: &CoefficientState) -> i64;
+    /// The coefficient of an irreversible code-block before its step is
+    /// applied, Formula E-6's `q + r 2^(Mb - Nb)` with `r` one half, as an
+    /// `f64`. The magnitude has at most 37 bits (E-2) and the half adds one
+    /// below it, so the value is exact.
+    fn reconstructed_real(&self, state: &CoefficientState) -> f64;
     fn set_sign(&mut self, sign: u8);
     fn sign(&self) -> u8;
     fn push_bit_at(&mut self, bit: u32, position: u8);
@@ -326,6 +331,21 @@ macro_rules! magnitude {
                     -magnitude
                 } else {
                     magnitude
+                }
+            }
+
+            fn reconstructed_real(&self, state: &CoefficientState) -> f64 {
+                // At most 2^63 - 1, which an `f64` holds to within its own
+                // rounding; E-2 keeps a real magnitude to 37 bits, held exactly.
+                let magnitude = (self.0 & !(1 << Self::BITS)) as f64;
+                if magnitude == 0.0 {
+                    return 0.0;
+                }
+                let offset = 0.5 * crate::math::pow2i_f64(i32::from(state.decoded_bit_position()));
+                if self.sign() == 1 {
+                    -(magnitude + offset)
+                } else {
+                    magnitude + offset
                 }
             }
 

@@ -268,22 +268,55 @@ impl<'a> Image<'a> {
         &'a self,
         decoder_context: &mut DecoderContext<'a>,
     ) -> Result<Vec<ExactComponent>> {
+        self.decode_integers(decoder_context, false)
+    }
+
+    /// [`Image::decode_exact`], and a component under the 9-7 irreversible
+    /// filter reconstructed in `f64` rather than refused.
+    ///
+    /// ISO/IEC 15444-1 states no integers for such a component: Formula E-6's
+    /// reconstruction parameter "can be arbitrarily chosen by the decoder"
+    /// (E.1.1.2), and F.3.8.2's lifting and G.3's transformation are
+    /// real-valued. [`Image::decode`] computes them in `f32`, whose rounding
+    /// past 2^24 is more than a sample's unit; this computes Formula E-6 with
+    /// `r` one half, as the float path chooses it, exactly in `f64`, then
+    /// F.3.8.2 with Table F-4's parameters and G.3's transformation in `f64`,
+    /// and rounds each sample to the nearest integer in the component's range.
+    /// [`ExactComponent::is_reconstructed`] says which components these are;
+    /// a reversible one is read as [`Image::decode_exact`] reads it.
+    pub fn decode_reconstructed(
+        &'a self,
+        decoder_context: &mut DecoderContext<'a>,
+    ) -> Result<Vec<ExactComponent>> {
+        self.decode_integers(decoder_context, true)
+    }
+
+    fn decode_integers(
+        &'a self,
+        decoder_context: &mut DecoderContext<'a>,
+        real: bool,
+    ) -> Result<Vec<ExactComponent>> {
         if self.header.skipped_resolution_levels != 0 {
             bail!(DecodingError::ExactAtReducedResolution);
         }
 
         decoder_context.exact = true;
+        decoder_context.real = real;
         let decoded = j2c::decode(self.codestream, &self.header, decoder_context);
         decoder_context.exact = false;
+        decoder_context.real = false;
         decoded?;
 
+        let reconstructed = core::mem::take(&mut decoder_context.real_channels);
         let mut components: Vec<ExactComponent> =
             core::mem::take(&mut decoder_context.exact_channels)
                 .into_iter()
                 .zip(&self.header.component_infos)
-                .map(|(samples, info)| ExactComponent {
+                .enumerate()
+                .map(|(idx, (samples, info))| ExactComponent {
                     samples,
                     bit_depth: info.size_info.precision,
+                    reconstructed: reconstructed.get(idx).is_some_and(|real| !real.is_empty()),
                 })
                 .collect();
 
@@ -354,6 +387,9 @@ fn resolve_palette_indices_exact(
                 resolved.push(ExactComponent {
                     samples,
                     bit_depth: column_info.bit_depth,
+                    // The palette's integers, chosen by indices that are
+                    // themselves a reconstruction where the component is one.
+                    reconstructed: component.reconstructed,
                 });
             }
         }

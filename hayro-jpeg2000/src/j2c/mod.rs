@@ -36,16 +36,27 @@ pub(crate) struct ParsedCodestream<'a> {
 pub struct ExactComponent {
     pub(crate) samples: Vec<i64>,
     pub(crate) bit_depth: u8,
+    pub(crate) reconstructed: bool,
 }
 
 impl ExactComponent {
+    /// Whether this component is under the 9-7 filter, its samples a
+    /// reconstruction in `f64` rounded to integers rather than integers the
+    /// codestream states (only [`crate::Image::decode_reconstructed`] answers
+    /// one).
+    pub fn is_reconstructed(&self) -> bool {
+        self.reconstructed
+    }
+
     /// The bit depth of this component, 1 to 38 (ISO/IEC 15444-1 Table A.11).
     pub fn bit_depth(&self) -> u8 {
         self.bit_depth
     }
 
     /// The samples of this component, row by row, each the integer the
-    /// codestream states after G.1.2's DC level shift.
+    /// codestream states after G.1.2's DC level shift, or for a
+    /// [reconstructed](Self::is_reconstructed) one the nearest integer in the
+    /// component's range to its reconstruction.
     pub fn samples(&self) -> &[i64] {
         &self.samples
     }

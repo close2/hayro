@@ -84,6 +84,7 @@ pub(crate) fn decode<'a>(
             &mut ctx.tile_decode_context,
             &mut ctx.channel_data,
             &mut ctx.exact_channels,
+            &mut ctx.real_channels,
             &mut ctx.storage,
         )?;
     }
@@ -93,9 +94,18 @@ pub(crate) fn decode<'a>(
     // images exist!
     if ctx.exact {
         if tiles[0].mct {
-            exact::inverse_rct(&mut ctx.exact_channels, header)?;
+            if tiles[0].component_infos[0].wavelet_transform() == WaveletTransform::Irreversible97 {
+                exact::inverse_ict(&mut ctx.real_channels, header)?;
+            } else {
+                exact::inverse_rct(&mut ctx.exact_channels, header)?;
+            }
         }
         exact::apply_sign_shift(&mut ctx.exact_channels, &header.component_infos);
+        exact::settle_real(
+            &mut ctx.exact_channels,
+            &ctx.real_channels,
+            &header.component_infos,
+        );
         return Ok(());
     }
 
@@ -120,6 +130,13 @@ pub struct DecoderContext<'a> {
     pub(crate) exact: bool,
     /// The samples of each channel of an exact decode.
     pub(crate) exact_channels: Vec<Vec<i64>>,
+    /// Whether an exact decode also reconstructs a 9-7 component, in `f64`
+    /// (`Image::decode_reconstructed`).
+    pub(crate) real: bool,
+    /// The real-valued samples of each 9-7 channel of such a decode, before
+    /// they are rounded into [`Self::exact_channels`]; empty for a reversible
+    /// channel, and empty altogether unless [`Self::real`] is set.
+    pub(crate) real_channels: Vec<Vec<f64>>,
     storage: DecompositionStorage<'a>,
 }
 
@@ -130,6 +147,7 @@ impl DecoderContext<'_> {
 
         self.channel_data.clear();
         self.exact_channels.clear();
+        self.real_channels.clear();
         let sample_count = (header.size_data.image_width() as usize)
             .checked_mul(header.size_data.image_height() as usize)
             .ok_or(ValidationError::ImageTooLarge)?;
@@ -145,6 +163,11 @@ impl DecoderContext<'_> {
             if self.exact {
                 self.exact_channels.push(alloc::vec![0; sample_count]);
             }
+            if self.exact && self.real {
+                let irreversible = info.wavelet_transform() == WaveletTransform::Irreversible97;
+                self.real_channels
+                    .push(alloc::vec![0.0; if irreversible { sample_count } else { 0 }]);
+            }
         }
 
         Ok(())
@@ -158,6 +181,7 @@ fn decode_tile<'a, 'b>(
     tile_ctx: &mut TileDecodeContext,
     channel_data: &mut [ComponentData],
     exact_channels: &mut [Vec<i64>],
+    real_channels: &mut [Vec<f64>],
     storage: &mut DecompositionStorage<'a>,
 ) -> Result<()> {
     storage.reset();
@@ -173,11 +197,20 @@ fn decode_tile<'a, 'b>(
     // Interleave bitplane decoding, IDWT, and storage for each component tile
     // so we can reuse the coefficient and IDWT buffers.
     let exact = !exact_channels.is_empty();
+    // Whether a decode is exact, and whether it reconstructs a 9-7
+    // component, is read from these stores being non-empty, so a context
+    // reused for another kind of decode empties them.
+    storage.exact_coefficients.clear();
     if exact {
-        storage.exact_coefficients.clear();
         storage
             .exact_coefficients
             .resize(storage.coefficients.len(), 0);
+    }
+    storage.real_coefficients.clear();
+    if !real_channels.is_empty() {
+        storage
+            .real_coefficients
+            .resize(storage.coefficients.len(), 0.0);
     }
 
     for (idx, component_info) in header.component_infos.iter().enumerate() {
@@ -186,13 +219,40 @@ fn decode_tile<'a, 'b>(
             storage.coefficients[..count].fill(0.0);
             let exact_count = count.min(storage.exact_coefficients.len());
             storage.exact_coefficients[..exact_count].fill(0);
+            let real_count = count.min(storage.real_coefficients.len());
+            storage.real_coefficients[..real_count].fill(0.0);
         }
         // We then decode the bitplanes of each code block, yielding the
         // (possibly dequantized) coefficients of each code block.
         decode_component_tile_bit_planes(idx, tile, tile_ctx, storage, header)?;
+        if exact && component_info.wavelet_transform() == WaveletTransform::Irreversible97 {
+            // F.3.8.2's real-valued lifting and the same placement, in `f64`.
+            let (samples, rect) = exact::idwt(
+                storage,
+                &storage.real_coefficients,
+                idx,
+                header,
+                exact::filter_97i,
+            );
+            store_samples(
+                tile,
+                header,
+                component_info,
+                &samples,
+                rect,
+                &mut real_channels[idx],
+            );
+            continue;
+        }
         if exact {
             // Annex F's integer lifting and the same placement, in `i64`.
-            let (samples, rect) = exact::idwt(storage, idx, header);
+            let (samples, rect) = exact::idwt(
+                storage,
+                &storage.exact_coefficients,
+                idx,
+                header,
+                exact::filter_53r,
+            );
             store_samples(
                 tile,
                 header,
@@ -306,6 +366,9 @@ pub(crate) struct DecompositionStorage<'a> {
     pub(crate) coefficients: Vec<f32>,
     /// The coefficients of an exact decode, indexed as [`Self::coefficients`].
     pub(crate) exact_coefficients: Vec<i64>,
+    /// The dequantised coefficients of a 9-7 component in an exact decode
+    /// that reconstructs one, indexed as [`Self::coefficients`].
+    pub(crate) real_coefficients: Vec<f64>,
     pub(crate) sub_bands: Vec<SubBand>,
     pub(crate) decompositions: Vec<Decomposition>,
     pub(crate) tile_decompositions: Vec<TileDecompositions>,
@@ -398,7 +461,8 @@ fn decode_sub_band_bitplanes(
         component_info.quantization_info.quantization_style != QuantizationStyle::NoQuantization;
     let irreversible = component_info.wavelet_transform() == WaveletTransform::Irreversible97;
     let exact = !storage.exact_coefficients.is_empty();
-    if exact && (quantised || irreversible) {
+    let real = exact && irreversible && !storage.real_coefficients.is_empty();
+    if exact && !real && (quantised || irreversible) {
         bail!(DecodingError::NotReversible);
     }
     let dequantization_step = {
@@ -421,6 +485,23 @@ fn decode_sub_band_bitplanes(
 
             crate::math::pow2i(r_b as i32 - exponent as i32) * (1.0 + (mantissa as f32) / 2048.0)
         }
+    };
+    // Formula E-3's step again in `f64` for a 9-7 component reconstructed
+    // there: `2^(Rb - εb)` is a power of two and `1 + μb / 2^11` has twelve
+    // significant bits, so the step is exact, and so is its product with a
+    // coefficient of at most 38 significant bits.
+    let real_step = if !real || !quantised {
+        1.0
+    } else {
+        let (exponent, mantissa) =
+            component_info.exponent_mantissa(sub_band.sub_band_type, resolution)?;
+        let log_gain = match sub_band.sub_band_type {
+            SubBandType::LowLow => 0,
+            SubBandType::LowHigh | SubBandType::HighLow => 1,
+            SubBandType::HighHigh => 2,
+        };
+        let r_b = i32::from(component_info.size_info.precision) + log_gain;
+        crate::math::pow2i_f64(r_b - i32::from(exponent)) * (1.0 + f64::from(mantissa) / 2048.0)
     };
 
     let num_bitplanes = {
@@ -471,10 +552,19 @@ fn decode_sub_band_bitplanes(
                     base_idx,
                     stride,
                     &mut storage.coefficients[sub_band.coefficients.clone()],
-                    storage
-                        .exact_coefficients
-                        .get_mut(sub_band.coefficients.clone())
-                        .unwrap_or_default(),
+                    CodeBlockStore {
+                        exact: storage
+                            .exact_coefficients
+                            .get_mut(sub_band.coefficients.clone())
+                            .filter(|_| !real)
+                            .unwrap_or_default(),
+                        real: storage
+                            .real_coefficients
+                            .get_mut(sub_band.coefficients.clone())
+                            .filter(|_| real)
+                            .unwrap_or_default(),
+                        real_step,
+                    },
                     irreversible,
                     dequantization_step,
                 );
@@ -494,10 +584,19 @@ fn decode_sub_band_bitplanes(
                     base_idx,
                     stride,
                     &mut storage.coefficients[sub_band.coefficients.clone()],
-                    storage
-                        .exact_coefficients
-                        .get_mut(sub_band.coefficients.clone())
-                        .unwrap_or_default(),
+                    CodeBlockStore {
+                        exact: storage
+                            .exact_coefficients
+                            .get_mut(sub_band.coefficients.clone())
+                            .filter(|_| !real)
+                            .unwrap_or_default(),
+                        real: storage
+                            .real_coefficients
+                            .get_mut(sub_band.coefficients.clone())
+                            .filter(|_| real)
+                            .unwrap_or_default(),
+                        real_step,
+                    },
                     irreversible,
                     dequantization_step,
                 );
@@ -508,21 +607,42 @@ fn decode_sub_band_bitplanes(
     Ok(())
 }
 
+/// Where an exact decode keeps one sub-band's coefficients: as integers for
+/// a reversible component, or as `f64`s times `real_step` for a 9-7 one. At
+/// most one of the two is non-empty, and neither in a drawing decode.
+struct CodeBlockStore<'s> {
+    exact: &'s mut [i64],
+    real: &'s mut [f64],
+    real_step: f64,
+}
+
 /// Copy a decoded code-block's coefficients into its sub-band, from
 /// `base_idx` with `stride` samples a row: as integers where the decode is
-/// exact (`exact_store` is not empty), otherwise as floats times the
-/// dequantisation step.
+/// exact, as `f64`s times the step where it reconstructs a 9-7 component,
+/// otherwise as floats times the dequantisation step.
 fn store_code_block<M: Magnitude>(
     context: &BitPlaneDecodeContext<M>,
     mut base_idx: usize,
     stride: usize,
     float_store: &mut [f32],
-    exact_store: &mut [i64],
+    store: CodeBlockStore<'_>,
     irreversible: bool,
     dequantization_step: f32,
 ) {
+    let CodeBlockStore {
+        exact: exact_store,
+        real: real_store,
+        real_step,
+    } = store;
     for (coefficients, coefficient_states) in context.coefficient_rows() {
-        if exact_store.is_empty() {
+        if !real_store.is_empty() {
+            let out_row = &mut real_store[base_idx..];
+            for ((output, coefficient), coefficient_state) in
+                out_row.iter_mut().zip(coefficients).zip(coefficient_states)
+            {
+                *output = coefficient.reconstructed_real(coefficient_state) * real_step;
+            }
+        } else if exact_store.is_empty() {
             let out_row = &mut float_store[base_idx..];
             for ((output, coefficient), coefficient_state) in
                 out_row.iter_mut().zip(coefficients).zip(coefficient_states)
